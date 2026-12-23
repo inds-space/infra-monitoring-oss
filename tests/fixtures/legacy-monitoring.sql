@@ -1,0 +1,22 @@
+CREATE TABLE agent_credentials (monitor_id TEXT PRIMARY KEY,token_sha256 TEXT NOT NULL,created_at INTEGER NOT NULL,revoked_at INTEGER,FOREIGN KEY (monitor_id) REFERENCES monitors(id) ON DELETE CASCADE);
+CREATE TABLE incident_events (id INTEGER PRIMARY KEY AUTOINCREMENT,incident_id TEXT NOT NULL,event_type TEXT NOT NULL,created_at INTEGER NOT NULL,data_json TEXT NOT NULL DEFAULT '{}',FOREIGN KEY (incident_id) REFERENCES incidents(id) ON DELETE CASCADE);
+CREATE TABLE incidents (id TEXT PRIMARY KEY,monitor_id TEXT NOT NULL,severity TEXT NOT NULL CHECK (severity IN ('warning','critical')),status TEXT NOT NULL CHECK (status IN ('open','acknowledged','resolved')),opened_at INTEGER NOT NULL,acknowledged_at INTEGER,resolved_at INTEGER,summary TEXT,last_notification_at INTEGER,FOREIGN KEY (monitor_id) REFERENCES monitors(id) ON DELETE CASCADE);
+CREATE TABLE latest_results (monitor_id TEXT PRIMARY KEY,occurrence_key TEXT,checked_at INTEGER NOT NULL,ok INTEGER NOT NULL CHECK (ok IN (0,1)),latency_ms REAL,detail TEXT,result_json TEXT NOT NULL DEFAULT '{}',FOREIGN KEY (monitor_id) REFERENCES monitors(id) ON DELETE CASCADE);
+CREATE TABLE maintenance_windows (id TEXT PRIMARY KEY,monitor_id TEXT,starts_at INTEGER NOT NULL,ends_at INTEGER NOT NULL,reason TEXT,created_at INTEGER NOT NULL,FOREIGN KEY (monitor_id) REFERENCES monitors(id) ON DELETE CASCADE);
+CREATE TABLE monitor_state (monitor_id TEXT PRIMARY KEY,state TEXT NOT NULL DEFAULT 'UP' CHECK (state IN ('UP','SUSPECT','DOWN','RECOVERING')),consecutive_failures INTEGER NOT NULL DEFAULT 0,consecutive_successes INTEGER NOT NULL DEFAULT 0,last_change_at INTEGER,last_check_at INTEGER,last_success_at INTEGER,last_failure_at INTEGER,latency_ms REAL,detail TEXT,updated_at INTEGER NOT NULL,FOREIGN KEY (monitor_id) REFERENCES monitors(id) ON DELETE CASCADE);
+CREATE TABLE monitors (id TEXT PRIMARY KEY,name TEXT NOT NULL,kind TEXT NOT NULL CHECK (kind IN ('http','tcp','udp','presence')),target TEXT,port INTEGER,enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),severity TEXT NOT NULL DEFAULT 'warning' CHECK (severity IN ('warning','critical')),failure_threshold INTEGER NOT NULL DEFAULT 2 CHECK (failure_threshold >= 1),recovery_threshold INTEGER NOT NULL DEFAULT 1 CHECK (recovery_threshold >= 1),public INTEGER NOT NULL DEFAULT 0 CHECK (public IN (0,1)),public_name TEXT,config_json TEXT NOT NULL DEFAULT '{}',created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);
+CREATE TABLE notification_state (incident_id TEXT NOT NULL,channel TEXT NOT NULL,last_sent_at INTEGER,attempt_count INTEGER NOT NULL DEFAULT 0,last_error TEXT,PRIMARY KEY (incident_id, channel),FOREIGN KEY (incident_id) REFERENCES incidents(id) ON DELETE CASCADE);
+CREATE TABLE probe_occurrences (occurrence_key TEXT PRIMARY KEY,monitor_id TEXT NOT NULL,due_at INTEGER NOT NULL,claimed_at INTEGER NOT NULL,completed_at INTEGER,result_ok INTEGER,FOREIGN KEY (monitor_id) REFERENCES monitors(id) ON DELETE CASCADE);
+CREATE INDEX idx_incidents_status ON incidents(status, opened_at DESC);
+CREATE INDEX idx_monitor_state_state ON monitor_state(state);
+CREATE INDEX idx_occurrences_monitor_due ON probe_occurrences(monitor_id, due_at DESC);
+CREATE UNIQUE INDEX incidents_one_open_per_monitor ON incidents(monitor_id) WHERE status IN ('open','acknowledged');
+
+INSERT INTO monitors VALUES ('example-web','Example website','http','https://www.example.com',NULL,1,'critical',2,1,1,'Example','{}',1,1);
+INSERT INTO monitor_state VALUES ('example-web','UP',0,0,1,1,1,NULL,1,'ok',1);
+INSERT INTO latest_results VALUES ('example-web','example-web:1',1,1,1,'ok','{}');
+INSERT INTO incidents VALUES ('inc','example-web','critical','open',1,NULL,NULL,'legacy',NULL);
+INSERT INTO incident_events(incident_id,event_type,created_at,data_json) VALUES ('inc','opened',1,'{}');
+INSERT INTO maintenance_windows VALUES ('maint','example-web',1,2,'test',1);
+INSERT INTO notification_state VALUES ('inc','discord',1,1,NULL);
+INSERT INTO probe_occurrences VALUES ('example-web:1','example-web',1,1,1,1);

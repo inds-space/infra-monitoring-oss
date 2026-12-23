@@ -1,0 +1,14 @@
+node_modules/
+target/
+agent/target/
+.wrangler/
+.wrangler-*/
+.dev.vars
+*.log
+*-backup.sql
+backups/
+.playwright-cli/
+output/
+aws/monitoring/dist/
+frontend/dist/
+work/

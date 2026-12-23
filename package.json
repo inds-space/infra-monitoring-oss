@@ -1,0 +1,14 @@
+{
+  "name": "infra-monitoring",
+  "private": true,
+  "scripts": {
+    "check:workers": "wrangler deploy --dry-run --config workers/monitoring-coordinator/wrangler.jsonc && wrangler deploy --dry-run --config workers/http-monitoring/wrangler.jsonc && wrangler deploy --dry-run --config workers/tcp-monitoring/wrangler.jsonc && wrangler deploy --dry-run --config workers/status-monitoring/wrangler.jsonc",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.125.0"
+  },
+  "overrides": {
+    "undici": "7.30.1"
+  }
+}

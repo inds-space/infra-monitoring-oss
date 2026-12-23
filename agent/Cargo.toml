@@ -1,0 +1,19 @@
+[package]
+name = "monitor-agent"
+version = "0.2.3"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+futures-util = { version = "0.3.34", features = ["sink"] }
+reqwest = { version = "0.13.4", features = ["json"] }
+self-replace = "1.5.0"
+semver = "1.0.28"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+sha2 = "0.11.0"
+tokio = { version = "1.53.1", features = ["full"] }
+tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8.1"

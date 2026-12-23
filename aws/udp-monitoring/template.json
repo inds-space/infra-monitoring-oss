@@ -1,0 +1,174 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Coordinator-invoked, replay-resistant IPv4/IPv6 UDP probes with no AWS scheduler.",
+  "Parameters": {
+    "MonitorPublicModulus": {
+      "Type": "String",
+      "Description": "Base64url RSA public modulus returned by monitoring-coordinator /internal/bootstrap."
+    },
+    "MonitorPublicExponent": {
+      "Type": "String",
+      "Description": "Base64url RSA public exponent returned by monitoring-coordinator /internal/bootstrap.",
+      "Default": "AQAB"
+    },
+    "ExecutionRoleArn": {
+      "Type": "String",
+      "Description": "Lambda execution role ARN"
+    }
+  },
+  "Resources": {
+    "UdpFunction": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "FunctionName": "udp-monitoring",
+        "Runtime": "python3.12",
+        "Handler": "index.handler",
+        "Role": {
+          "Ref": "ExecutionRoleArn"
+        },
+        "Timeout": 10,
+        "MemorySize": 128,
+        "Description": "Coordinator-invoked UDP probe executor; no scheduler. RSA-signed requests only.",
+        "Environment": {
+          "Variables": {
+            "MONITOR_PUB_N": {
+              "Ref": "MonitorPublicModulus"
+            },
+            "MONITOR_PUB_E": {
+              "Ref": "MonitorPublicExponent"
+            }
+          }
+        },
+        "Code": {
+          "ZipFile": {
+            "Fn::Join": [
+              "\n",
+              [
+                "import base64, hashlib, hmac, json, os, socket, time",
+                "",
+                "def b64u(value):",
+                "    return base64.urlsafe_b64decode(value + \"=\" * (-len(value) % 4))",
+                "",
+                "def body(event):",
+                "    value = event.get(\"body\") or \"{}\"",
+                "    return base64.b64decode(value).decode() if event.get(\"isBase64Encoded\") else value",
+                "",
+                "def verify(event):",
+                "    headers = {str(k).lower(): str(v) for k, v in (event.get(\"headers\") or {}).items()}",
+                "    timestamp = headers.get(\"x-monitor-timestamp\", \"\")",
+                "    signature = headers.get(\"x-monitor-signature\", \"\")",
+                "    try:",
+                "        if abs(int(time.time() * 1000) - int(timestamp)) > 120000:",
+                "            return False",
+                "        encoded = b64u(signature)",
+                "        modulus = int.from_bytes(b64u(os.environ[\"MONITOR_PUB_N\"]), \"big\")",
+                "        exponent = int.from_bytes(b64u(os.environ[\"MONITOR_PUB_E\"]), \"big\")",
+                "        size = (modulus.bit_length() + 7) // 8",
+                "        message = pow(int.from_bytes(encoded, \"big\"), exponent, modulus).to_bytes(size, \"big\")",
+                "        digest = hashlib.sha256((timestamp + \".\" + body(event)).encode()).digest()",
+                "        digest_info = bytes.fromhex(\"3031300d060960864801650304020105000420\") + digest",
+                "        expected = b\"\\x00\\x01\" + b\"\\xff\" * (size - len(digest_info) - 3) + b\"\\x00\" + digest_info",
+                "        return hmac.compare_digest(message, expected)",
+                "    except Exception:",
+                "        return False",
+                "",
+                "def response(status, payload):",
+                "    return {\"statusCode\": status, \"headers\": {\"content-type\": \"application/json\"}, \"body\": json.dumps(payload)}",
+                "",
+                "def handler(event, context):",
+                "    if not verify(event):",
+                "        return response(401, {\"ok\": False, \"error\": \"unauthorized\"})",
+                "    request = json.loads(body(event))",
+                "    host, port = request.get(\"host\"), int(request.get(\"port\", 0))",
+                "    timeout_ms = max(100, min(8000, int(request.get(\"timeout_ms\", 3000))))",
+                "    if not host or port < 1 or port > 65535:",
+                "        return response(400, {\"ok\": False, \"error\": \"invalid_target\"})",
+                "    payload = base64.b64decode(request[\"payload_base64\"]) if request.get(\"payload_base64\") else str(request.get(\"payload\", \"ping\")).encode()",
+                "    expected = base64.b64decode(request[\"expected_response_base64\"]) if request.get(\"expected_response_base64\") else (str(request[\"expected_response\"]).encode() if request.get(\"expected_response\") is not None else None)",
+                "    family = {\"ipv4\": socket.AF_INET, \"ipv6\": socket.AF_INET6}.get(request.get(\"address_family\"), socket.AF_UNSPEC)",
+                "    started = time.perf_counter()",
+                "    output = None",
+                "    try:",
+                "        targets = socket.getaddrinfo(host, port, family, socket.SOCK_DGRAM)",
+                "        if not targets:",
+                "            raise OSError(\"no_address\")",
+                "        for af, socktype, proto, _, address in targets:",
+                "            sock = socket.socket(af, socktype, proto)",
+                "            try:",
+                "                remaining = max(0.1, timeout_ms / 1000 - (time.perf_counter() - started))",
+                "                sock.settimeout(remaining)",
+                "                sock.sendto(payload, address)",
+                "                data, remote = sock.recvfrom(65535)",
+                "                latency = round((time.perf_counter() - started) * 1000, 2)",
+                "                ok = expected is None or expected in data",
+                "                output = {\"ok\": ok, \"latency_ms\": latency, \"bytes_received\": len(data), \"response_base64\": base64.b64encode(data).decode(), \"remote\": remote[0], \"address_family\": \"ipv6\" if af == socket.AF_INET6 else \"ipv4\", \"error\": None if ok else \"unexpected_response\"}",
+                "                break",
+                "            except Exception as error:",
+                "                output = {\"ok\": False, \"latency_ms\": round((time.perf_counter() - started) * 1000, 2), \"error\": str(error)}",
+                "            finally:",
+                "                sock.close()",
+                "    except Exception as error:",
+                "        output = {\"ok\": False, \"latency_ms\": round((time.perf_counter() - started) * 1000, 2), \"error\": str(error)}",
+                "    output.update({\"monitor_id\": request.get(\"monitor_id\"), \"occurrence_key\": request.get(\"occurrence_key\"), \"checked_at\": int(time.time() * 1000)})",
+                "    return response(200, output)"
+              ]
+            ]
+          }
+        }
+      }
+    },
+    "UdpUrl": {
+      "Type": "AWS::Lambda::Url",
+      "Properties": {
+        "TargetFunctionArn": {
+          "Fn::GetAtt": [
+            "UdpFunction",
+            "Arn"
+          ]
+        },
+        "AuthType": "NONE",
+        "InvokeMode": "BUFFERED"
+      }
+    },
+    "UrlPermission": {
+      "Type": "AWS::Lambda::Permission",
+      "Properties": {
+        "FunctionName": {
+          "Ref": "UdpFunction"
+        },
+        "Action": "lambda:InvokeFunctionUrl",
+        "Principal": "*",
+        "FunctionUrlAuthType": "NONE"
+      }
+    },
+    "InvokePermission": {
+      "Type": "AWS::Lambda::Permission",
+      "Properties": {
+        "FunctionName": {
+          "Ref": "UdpFunction"
+        },
+        "Action": "lambda:InvokeFunction",
+        "Principal": "*",
+        "InvokedViaFunctionUrl": true
+      }
+    }
+  },
+  "Outputs": {
+    "FunctionArn": {
+      "Value": {
+        "Fn::GetAtt": [
+          "UdpFunction",
+          "Arn"
+        ]
+      }
+    },
+    "FunctionUrl": {
+      "Value": {
+        "Fn::GetAtt": [
+          "UdpUrl",
+          "FunctionUrl"
+        ]
+      }
+    }
+  }
+}

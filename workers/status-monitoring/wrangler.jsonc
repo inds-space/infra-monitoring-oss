@@ -1,0 +1,52 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "status-monitoring",
+  "workers_dev": false,
+  "preview_urls": false,
+  "main": "src/index.mjs",
+  "compatibility_date": "2026-08-21",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "persist": true,
+      "invocation_logs": true
+    },
+    "traces": {
+      "enabled": true,
+      "persist": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "MONITORING_DB",
+      "database_name": "monitoring",
+      "database_id": "00000000-0000-4000-8000-000000000001"
+    },
+    {
+      "binding": "SCHEDULING_DB",
+      "database_name": "monitoring-scheduling",
+      "database_id": "00000000-0000-4000-8000-000000000002"
+    }
+  ],
+  "routes": [
+    { "pattern": "new.status.example.com", "custom_domain": true },
+    { "pattern": "monitoring.example.com", "custom_domain": true },
+    { "pattern": "dash.monitoring.example.com", "custom_domain": true }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "COORDINATOR",
+        "class_name": "MonitoringCoordinator",
+        "script_name": "monitoring-coordinator"
+      }
+    ]
+  }
+}

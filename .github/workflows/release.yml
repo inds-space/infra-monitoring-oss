@@ -1,0 +1,88 @@
+name: Release monitor-agent
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to publish
+        required: true
+        default: v0.2.3
+
+permissions:
+  contents: write
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh release view "$RELEASE_TAG" >/dev/null 2>&1 || gh release create "$RELEASE_TAG" --draft --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            source: agent/target/x86_64-pc-windows-msvc/release/monitor-agent.exe
+            asset: monitor-agent-windows-x86_64.exe
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            source: agent/target/x86_64-unknown-linux-musl/release/monitor-agent
+            asset: monitor-agent-linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            source: agent/target/aarch64-unknown-linux-musl/release/monitor-agent
+            asset: monitor-agent-linux-aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+      - run: cargo build --release --manifest-path agent/Cargo.toml --target ${{ matrix.target }}
+        env:
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $dumpbin = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { throw 'dumpbin.exe was not found' }
+          $imports = (& $dumpbin /dependents '${{ matrix.source }}') -join "`n"
+          if ($imports -match 'VCRUNTIME|MSVCP') { throw 'Windows release still depends on the Visual C++ runtime' }
+      - shell: bash
+        run: |
+          mkdir -p dist
+          cp '${{ matrix.source }}' 'dist/${{ matrix.asset }}'
+          './dist/${{ matrix.asset }}' version
+          cd dist
+          sha256sum '${{ matrix.asset }}' > '${{ matrix.asset }}.sha256'
+          gh release upload "$RELEASE_TAG" '${{ matrix.asset }}' '${{ matrix.asset }}.sha256' --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          mkdir dist
+          gh release download "$RELEASE_TAG" --pattern '*.sha256' --dir dist
+          sort -k2 dist/*.sha256 > dist/SHA256SUMS
+          gh release upload "$RELEASE_TAG" dist/SHA256SUMS --clobber
+          for checksum in dist/*.sha256; do
+            gh release delete-asset "$RELEASE_TAG" "$(basename "$checksum")" --yes
+          done
+          gh release edit "$RELEASE_TAG" --draft=false --latest
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,74 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "monitoring-coordinator",
+  "workers_dev": false,
+  "preview_urls": false,
+  "main": "src/index.mjs",
+  "compatibility_date": "2026-08-21",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "persist": true,
+      "invocation_logs": true
+    },
+    "traces": {
+      "enabled": true,
+      "persist": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "MONITORING_DB",
+      "database_name": "monitoring",
+      "database_id": "00000000-0000-4000-8000-000000000001"
+    },
+    {
+      "binding": "SCHEDULING_DB",
+      "database_name": "monitoring-scheduling",
+      "database_id": "00000000-0000-4000-8000-000000000002"
+    }
+  ],
+  "services": [
+    {
+      "binding": "HTTP_MONITORING",
+      "service": "http-monitoring",
+      "environment": "production"
+    },
+    {
+      "binding": "STATUS_MONITORING",
+      "service": "status-monitoring",
+      "environment": "production"
+    },
+    {
+      "binding": "TCP_MONITORING",
+      "service": "tcp-monitoring",
+      "environment": "production"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "COORDINATOR",
+        "class_name": "MonitoringCoordinator"
+      }
+    ]
+  },
+  "vars": {
+    "UDP_FUNCTION_URL": "https://udp.example.com/"
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "MonitoringCoordinator"
+      ]
+    }
+  ]
+}
