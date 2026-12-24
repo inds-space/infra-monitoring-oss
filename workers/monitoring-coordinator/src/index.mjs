@@ -1,6 +1,6 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import {
-  isDueAt,
+  latestDue,
   nextDue,
   occurrenceKey,
   persistProbe,
@@ -11,6 +11,10 @@ const json = (data, status = 200) => new Response(JSON.stringify(data), {
   headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
 });
 const nowMs = () => Date.now();
+// Used only for an alarm set by a version that did not record dispatched_until.
+// Matches the shortest interval a schedule can have.
+const FIRST_LOOKBACK_MS = 30_000;
+const NOTIFY_RETRY_MS = 30_000;
 
 async function sha256Hex(value) {
   const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)));
@@ -25,6 +29,20 @@ function constantTimeEqual(left, right) {
     difference |= (a[index] || 0) ^ (b[index] || 0);
   }
   return difference === 0;
+}
+
+// Older versions stored the deadline as a bare number.
+function pendingDeadline(value) {
+  return typeof value === "object" && value !== null
+    ? { deadline_at: Number(value.deadline_at || 0), timeout_ms: Number(value.timeout_ms || 45_000) }
+    : { deadline_at: Number(value || 0), timeout_ms: 45_000 };
+}
+
+// Nothing more to learn about an absent device once it is down or no longer
+// monitored. During maintenance no incident opens, so keep checking in case the
+// device is still missing when the window ends.
+function presenceSettled(result) {
+  return Boolean(result?.error) || (result?.state === "DOWN" && !result.maintenance);
 }
 
 export class MonitoringCoordinator extends DurableObject {
@@ -174,13 +192,11 @@ export class MonitoringCoordinator extends DurableObject {
     await this.ctx.storage.delete(`presence_deadline:${monitorId}`);
     const state = await this.env.MONITORING_DB.prepare("SELECT state FROM monitor_state WHERE monitor_id=?").bind(monitorId).first();
     if (!state || state.state !== "UP") {
-      this.ctx.waitUntil(this.env.STATUS_MONITORING.processResult({
+      this.ctx.waitUntil(this.reportPresence({
         monitor_id: monitorId,
         ok: true,
-        trustworthy: true,
         checked_at: timestamp,
         detail: "agent connected",
-        source: "presence",
       }));
     }
     await this.rescheduleAlarm();
@@ -209,34 +225,50 @@ export class MonitoringCoordinator extends DurableObject {
     webSocket.send(JSON.stringify({ type: "heartbeat_ack", received_at: timestamp }));
     const state = await this.env.MONITORING_DB.prepare("SELECT state FROM monitor_state WHERE monitor_id=?").bind(attachment.monitor_id).first();
     if (!state || state.state !== "UP") {
-      this.ctx.waitUntil(this.env.STATUS_MONITORING.processResult({
+      this.ctx.waitUntil(this.reportPresence({
         monitor_id: attachment.monitor_id,
         ok: true,
-        trustworthy: true,
         checked_at: timestamp,
         detail: "heartbeat resumed",
-        source: "presence",
       }));
     }
     await this.rescheduleAlarm();
+  }
+
+  // Reports a device result made outside the alarm. A state change may owe
+  // someone a message, and only the alarm sends those, so bring it forward.
+  async reportPresence(result) {
+    const outcome = await this.env.STATUS_MONITORING.processResult({
+      ...result,
+      trustworthy: true,
+      source: "presence",
+    });
+    if (outcome?.state && outcome.state !== outcome.previous_state) {
+      await this.ctx.storage.put("notify_at", nowMs());
+      await this.rescheduleAlarm();
+    }
+    return outcome;
+  }
+
+  async startPresenceDeadline(attachment, timestamp) {
+    const timeoutMs = Number(attachment.timeout_ms || 45_000);
+    await this.ctx.storage.put(`presence_deadline:${attachment.monitor_id}`, {
+      deadline_at: timestamp + timeoutMs,
+      timeout_ms: timeoutMs,
+    });
   }
 
   async webSocketClose(webSocket, code, reason, wasClean) {
     const attachment = webSocket.deserializeAttachment() || {};
     if (!attachment.monitor_id) return;
     const timestamp = nowMs();
-    await this.ctx.storage.put(
-      `presence_deadline:${attachment.monitor_id}`,
-      timestamp + Number(attachment.timeout_ms || 45_000),
-    );
+    await this.startPresenceDeadline(attachment, timestamp);
     if (!wasClean && code !== 1000) {
-      this.ctx.waitUntil(this.env.STATUS_MONITORING.processResult({
+      this.ctx.waitUntil(this.reportPresence({
         monitor_id: attachment.monitor_id,
         ok: false,
-        trustworthy: true,
         checked_at: timestamp,
         detail: `agent disconnected (${code}${reason ? `: ${reason}` : ""})`,
-        source: "presence",
       }));
     }
     await this.rescheduleAlarm();
@@ -246,47 +278,44 @@ export class MonitoringCoordinator extends DurableObject {
     const attachment = webSocket.deserializeAttachment() || {};
     if (!attachment.monitor_id) return;
     const timestamp = nowMs();
-    await this.ctx.storage.put(
-      `presence_deadline:${attachment.monitor_id}`,
-      timestamp + Number(attachment.timeout_ms || 45_000),
-    );
-    this.ctx.waitUntil(this.env.STATUS_MONITORING.processResult({
+    await this.startPresenceDeadline(attachment, timestamp);
+    this.ctx.waitUntil(this.reportPresence({
       monitor_id: attachment.monitor_id,
       ok: false,
-      trustworthy: true,
       checked_at: timestamp,
       detail: "agent websocket error",
-      source: "presence",
     }));
     await this.rescheduleAlarm();
   }
 
+  // Picks the earliest moment anything needs attention. That moment may already
+  // have passed: slow probes and D1 calls take time, and work that came due
+  // meanwhile must run now rather than be dropped. setAlarm with a past time
+  // fires immediately. The D1 read comes first so that an overlapping call
+  // cannot replace a newer alarm with one computed from older storage.
   async rescheduleAlarm() {
-    const timestamp = nowMs();
     const schedules = await this.env.SCHEDULING_DB.prepare(
       "SELECT id,monitor_id,protocol_route,interval_seconds,anchor_at FROM schedules WHERE enabled=1",
     ).all();
-    let target = null;
-    for (const schedule of schedules.results || []) {
-      const due = nextDue(schedule, timestamp);
-      if (target === null || due < target) target = due;
-    }
-    for (const webSocket of this.ctx.getWebSockets()) {
-      const deadline = Number((webSocket.deserializeAttachment() || {}).deadline_at || 0);
-      if (deadline > timestamp && (target === null || deadline < target)) target = deadline;
+    let dispatchedUntil = Number(await this.ctx.storage.get("dispatched_until") || 0);
+    if (!dispatchedUntil) {
+      dispatchedUntil = nowMs();
+      await this.ctx.storage.put("dispatched_until", dispatchedUntil);
     }
     const pending = await this.ctx.storage.list({ prefix: "presence_deadline:" });
-    for (const [, deadlineValue] of pending) {
-      const deadline = Number(deadlineValue || 0);
-      if (deadline > timestamp && (target === null || deadline < target)) target = deadline;
-    }
-    if (target === null) {
-      await this.ctx.storage.delete("alarm_target");
+    const notifyAt = Number(await this.ctx.storage.get("notify_at") || 0);
+    const candidates = [
+      ...(schedules.results || []).map((schedule) => nextDue(schedule, dispatchedUntil)),
+      ...this.ctx.getWebSockets().map((webSocket) => Number((webSocket.deserializeAttachment() || {}).deadline_at || 0)),
+      ...[...pending.values()].map((value) => pendingDeadline(value).deadline_at),
+      notifyAt,
+    ].filter((value) => value > 0);
+    if (!candidates.length) {
       await this.ctx.storage.deleteAlarm();
-    } else {
-      await this.ctx.storage.put("alarm_target", target);
-      await this.ctx.storage.setAlarm(target);
+      return null;
     }
+    const target = Math.min(...candidates);
+    await this.ctx.storage.setAlarm(target);
     return target;
   }
 
@@ -419,7 +448,7 @@ export class MonitoringCoordinator extends DurableObject {
         detail: "agent heartbeat deadline missed",
         source: "presence",
       });
-      const nextDeadline = result?.state === "DOWN"
+      const nextDeadline = presenceSettled(result)
         ? 0
         : timestamp + Math.max(...connections.map(({ attachment }) => Number(attachment.timeout_ms || 45_000)));
       for (const { webSocket, attachment } of connections) {
@@ -429,41 +458,64 @@ export class MonitoringCoordinator extends DurableObject {
     }
 
     const pending = await this.ctx.storage.list({ prefix: "presence_deadline:" });
-    for (const [key, deadline] of pending) {
-      if (Number(deadline) > timestamp) continue;
+    for (const [key, value] of pending) {
+      const { deadline_at: deadline, timeout_ms: timeoutMs } = pendingDeadline(value);
+      if (deadline > timestamp) continue;
       const monitorId = key.slice("presence_deadline:".length);
-      if (!connected.has(monitorId)) {
-        await this.env.STATUS_MONITORING.processResult({
-          monitor_id: monitorId,
-          ok: false,
-          trustworthy: true,
-          checked_at: timestamp,
-          detail: "agent did not reconnect before deadline",
-          source: "presence",
-        });
+      if (connected.has(monitorId)) {
+        await this.ctx.storage.delete(key);
+        continue;
       }
-      await this.ctx.storage.delete(key);
+      const result = await this.env.STATUS_MONITORING.processResult({
+        monitor_id: monitorId,
+        ok: false,
+        trustworthy: true,
+        checked_at: timestamp,
+        detail: "agent did not reconnect before deadline",
+        source: "presence",
+      });
+      // One missed deadline is a single failure, which is never enough to count
+      // as down. Keep checking until the device is down or reconnects. A device
+      // that reconnected during the call above has already removed the key.
+      if (await this.ctx.storage.get(key) === undefined) continue;
+      if (presenceSettled(result)) await this.ctx.storage.delete(key);
+      else await this.ctx.storage.put(key, { deadline_at: timestamp + timeoutMs, timeout_ms: timeoutMs });
     }
   }
 
   async alarm() {
     const firedAt = nowMs();
-    const target = Math.min(Number(await this.ctx.storage.get("alarm_target") || firedAt), firedAt);
     await this.evaluatePresence(firedAt);
 
     const schedules = await this.env.SCHEDULING_DB.prepare(
       "SELECT id,monitor_id,protocol_route,interval_seconds,anchor_at FROM schedules WHERE enabled=1",
     ).all();
-    const due = (schedules.results || []).filter((schedule) => isDueAt(schedule, target));
-    await Promise.allSettled(due.map((schedule) => this.dispatchSchedule(schedule, target)));
+    // Run every schedule with a slot since the last alarm, not only those due at
+    // this exact moment. Otherwise a check whose slot falls while another
+    // monitor's slow probe is running would never run. Only the latest slot
+    // counts, so a delay never causes a burst of catch-up checks.
+    const dispatchedUntil = Number(await this.ctx.storage.get("dispatched_until") || firedAt - FIRST_LOOKBACK_MS);
+    const due = (schedules.results || [])
+      .map((schedule) => ({ schedule, dueAt: latestDue(schedule, firedAt) }))
+      .filter(({ dueAt }) => dueAt !== null && dueAt > dispatchedUntil);
+    await this.ctx.storage.put("dispatched_until", firedAt);
+    await Promise.allSettled(due.map(({ schedule, dueAt }) => this.dispatchSchedule(schedule, dueAt)));
 
     // Outage pages are held for a confirmation window and released here, so a
-    // blip that resolves before the window closes never reaches a channel.
+    // blip that resolves before the window closes never reaches a channel. The
+    // status Worker says when it next has something to send or retry.
+    let notifyAt = null;
+    await this.ctx.storage.delete("notify_at");
     try {
-      await this.env.STATUS_MONITORING.flushNotifications();
+      notifyAt = (await this.env.STATUS_MONITORING.flushNotifications())?.next_at ?? null;
     } catch (error) {
       console.error("flushNotifications failed", String(error?.message || error));
+      notifyAt = nowMs() + NOTIFY_RETRY_MS;
     }
+    // A device may have changed state while messages were being sent; keep the
+    // earlier request it left behind.
+    const requested = await this.ctx.storage.get("notify_at");
+    if (notifyAt !== null) await this.ctx.storage.put("notify_at", Math.min(notifyAt, requested ?? notifyAt));
 
     await this.pruneOccurrenceClaims();
     await this.pruneLatencySamples();

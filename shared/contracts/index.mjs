@@ -37,14 +37,11 @@ export function nextDue(schedule, now) {
   return anchor + (Math.floor((now - anchor) / interval) + 1) * interval;
 }
 
-export function isDueAt(schedule, timestamp) {
+// The most recent slot at or before `now`, or null if the schedule has not started.
+export function latestDue(schedule, now) {
+  const next = nextDue(schedule, now);
   const anchor = Number(schedule.anchor_at);
-  const interval = Number(schedule.interval_seconds) * 1000;
-  return Number.isFinite(anchor)
-    && Number.isFinite(interval)
-    && interval > 0
-    && timestamp >= anchor
-    && (timestamp - anchor) % interval === 0;
+  return next === anchor && now < anchor ? null : next - Number(schedule.interval_seconds) * 1000;
 }
 
 export function occurrenceKey(scheduleId, dueAt) {

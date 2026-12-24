@@ -128,12 +128,32 @@ async function acknowledgeIncident(env, incidentId, actor) {
   return { ...incident, status: "acknowledged", acknowledged_at: at, acknowledged_by: actor };
 }
 
-async function notificationEnabled(env, channel, severity) {
+// How long an outage must persist before anyone is paged. Presence monitors in
+// particular flap for tens of seconds at a time; without a hold, every blip
+// became a DOWN message immediately followed by a RECOVERED one.
+const NOTIFY_CONFIRMATION_MS = 60_000;
+// A failed delivery is retried for as long as the outage lasts. Recoveries are
+// retried for a day, after which the news is stale.
+const RETRY_BASE_MS = 30_000;
+const RETRY_MAX_MS = 15 * 60_000;
+const RECOVERY_RETRY_WINDOW_MS = DAY;
+const DELIVERY_TIMEOUT_MS = 10_000;
+const DELIVERIES_PER_FLUSH = 20;
+
+function retryDelay(attempts) {
+  return Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1));
+}
+
+function channelEndpoint(env, channel) {
+  return channel === "discord" ? env.DISCORD_WEBHOOK : env.MESSENGER_CALL_ENDPOINT;
+}
+
+async function minimumSeverity(env, channel) {
   const rule = await env.MONITORING_DB.prepare(
     "SELECT enabled,minimum_severity FROM notification_rules WHERE channel=? ORDER BY updated_at DESC LIMIT 1",
   ).bind(channel).first();
-  if (!rule) return channel === "discord" ? severity !== "info" : severity === "critical";
-  return Boolean(rule.enabled) && SEVERITY[severity] >= SEVERITY[rule.minimum_severity];
+  if (!rule) return channel === "discord" ? "warning" : "critical";
+  return rule.enabled ? rule.minimum_severity : null;
 }
 
 async function recordNotificationAttempt(env, incidentId, eventType, channel, ok, status, error) {
@@ -148,101 +168,108 @@ async function recordNotificationAttempt(env, incidentId, eventType, channel, ok
   if (ok) await env.MONITORING_DB.prepare("UPDATE incidents SET last_notification_at=? WHERE id=?").bind(at, incidentId).run();
 }
 
-async function deliverChannel(env, incident, monitor, eventType, channel) {
-  const delivered = await env.MONITORING_DB.prepare(
-    "SELECT delivered_at FROM notification_deliveries WHERE incident_id=? AND event_type=? AND channel=?",
-  ).bind(incident.id, eventType, channel).first();
-  if (delivered?.delivered_at) return;
+function notificationText(incident, eventType) {
+  if (eventType === "opened") {
+    return `${incident.severity === "critical" ? "🚨" : "⚠️"} ${incident.monitor_name} is DOWN${incident.summary ? `\n${incident.summary}` : ""}`;
+  }
+  // The outage alert never got through, so this is the first anyone hears of it.
+  const minutes = Math.max(1, Math.round((incident.resolved_at - incident.opened_at) / 60_000));
+  return `✅ RECOVERED: ${incident.monitor_name}${incident.opened_delivered_at ? "" : `\nIt was down for about ${minutes} min. The outage alert could not be delivered.`}`;
+}
 
-  const recovered = eventType === "resolved";
-  const text = recovered
-    ? `✅ RECOVERED: ${monitor.name}`
-    : `${incident.severity === "critical" ? "🚨" : "⚠️"} ${monitor.name} is DOWN${incident.summary ? `\n${incident.summary}` : ""}`;
-  let endpoint;
-  let options;
+// Makes one delivery attempt. Returns whether it succeeded.
+async function deliverChannel(env, incident, eventType, channel) {
+  let body;
+  const headers = { "content-type": "application/json" };
   if (channel === "discord") {
-    endpoint = env.DISCORD_WEBHOOK;
-    options = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ content: text, allowed_mentions: { parse: [] } }) };
+    body = { content: notificationText(incident, eventType), allowed_mentions: { parse: [] } };
   } else {
-    endpoint = env.MESSENGER_CALL_ENDPOINT;
-    options = {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${env.MESSENGER_CALL_TOKEN || ""}`,
-      },
-      body: JSON.stringify({
-        incident_id: incident.id,
-        event: eventType,
-        severity: incident.severity,
-        monitor_name: monitor.name,
-        summary: incident.summary,
-        callback_url: env.MESSENGER_CALLBACK_URL || "https://new.status.example.com/api/callbacks/messenger",
-      }),
+    headers.authorization = `Bearer ${env.MESSENGER_CALL_TOKEN || ""}`;
+    body = {
+      incident_id: incident.id,
+      event: eventType,
+      severity: incident.severity,
+      monitor_name: incident.monitor_name,
+      summary: incident.summary,
+      callback_url: env.MESSENGER_CALLBACK_URL || "https://new.status.example.com/api/callbacks/messenger",
     };
   }
-
-  if (!endpoint) {
-    await recordNotificationAttempt(env, incident.id, eventType, channel, false, null, `${channel} endpoint is not configured`);
-    return;
+  let status = null;
+  let error = null;
+  try {
+    const response = await fetch(channelEndpoint(env, channel), {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(DELIVERY_TIMEOUT_MS),
+    });
+    status = response.status;
+    if (!response.ok) error = `HTTP ${status}`;
+  } catch (failure) {
+    error = String(failure?.message || failure);
   }
-
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      const response = await fetch(endpoint, options);
-      if (response.ok) {
-        await recordNotificationAttempt(env, incident.id, eventType, channel, true, response.status, null);
-        return;
-      }
-      await recordNotificationAttempt(env, incident.id, eventType, channel, false, response.status, `HTTP ${response.status}`);
-    } catch (error) {
-      await recordNotificationAttempt(env, incident.id, eventType, channel, false, null, String(error?.message || error));
-    }
-  }
+  await recordNotificationAttempt(env, incident.id, eventType, channel, error === null, status, error);
+  return error === null;
 }
 
-// How long an outage must persist before anyone is paged. Presence monitors in
-// particular flap for tens of seconds at a time; without a hold, every blip
-// became a DOWN message immediately followed by a RECOVERED one.
-const NOTIFY_CONFIRMATION_MS = 60_000;
-
-async function openedWasDelivered(env, incidentId) {
-  const row = await env.MONITORING_DB.prepare(
-    "SELECT delivered_at FROM notification_deliveries WHERE incident_id=? AND event_type='opened' AND delivered_at IS NOT NULL LIMIT 1",
-  ).bind(incidentId).first();
-  return Boolean(row);
-}
-
-async function notifyTransition(env, incident, monitor, eventType) {
-  // Never announce a recovery for an outage that was never announced.
-  if (eventType === "resolved" && !(await openedWasDelivered(env, incident.id))) return;
-  for (const channel of ["discord", "messenger"]) {
-    if (await notificationEnabled(env, channel, incident.severity)) {
-      await deliverChannel(env, incident, monitor, eventType, channel);
-    }
-  }
-}
-
-// Called from the coordinator alarm. Releases held pages for incidents that
-// have now outlived the confirmation window and are still unresolved.
-async function flushNotifications(env) {
-  const rows = await env.MONITORING_DB.prepare(
-    "SELECT i.id,i.monitor_id,i.severity,i.status,i.summary,i.opened_at,m.name monitor_name,m.component_id "
+// Every message still owed on a channel: outages past the confirmation window,
+// and recoveries from outages that channel was told about, or should have been.
+// An outage that ended inside the window was never attempted, so it stays silent.
+async function owedNotifications(env, channel, at) {
+  const minimum = await minimumSeverity(env, channel);
+  if (minimum === null || !channelEndpoint(env, channel)) return [];
+  const query = await env.MONITORING_DB.prepare(
+    "SELECT i.id,i.monitor_id,i.severity,i.status,i.summary,i.opened_at,i.resolved_at,m.name monitor_name,m.component_id,"
+      + "o.delivered_at opened_delivered_at,COALESCE(CASE WHEN i.status='resolved' THEN r.attempt_count ELSE o.attempt_count END,0) attempts,"
+      + "(SELECT MAX(a.attempted_at) FROM notification_attempts a WHERE a.incident_id=i.id AND a.channel=? "
+      + "AND a.event_type=CASE WHEN i.status='resolved' THEN 'resolved' ELSE 'opened' END) last_attempt_at "
       + "FROM incidents i JOIN monitors m ON m.id=i.monitor_id "
-      + "LEFT JOIN notification_deliveries d ON d.incident_id=i.id AND d.event_type='opened' "
-      + "WHERE i.status IN ('open','acknowledged') AND i.opened_at<=? AND d.incident_id IS NULL LIMIT 20",
-  ).bind(now() - NOTIFY_CONFIRMATION_MS).all();
-  let released = 0;
-  for (const row of rows.results || []) {
-    const maintenance = await activeMaintenance(env, { id: row.monitor_id, component_id: row.component_id }, now());
-    if (maintenance) continue;
-    await notifyTransition(env, row, { name: row.monitor_name }, "opened");
-    released += 1;
-  }
-  return { released };
+      + "LEFT JOIN notification_deliveries o ON o.incident_id=i.id AND o.event_type='opened' AND o.channel=? "
+      + "LEFT JOIN notification_deliveries r ON r.incident_id=i.id AND r.event_type='resolved' AND r.channel=? "
+      + "WHERE (i.status IN ('open','acknowledged') AND o.delivered_at IS NULL) "
+      + "OR (i.status='resolved' AND i.resolved_at>? AND o.incident_id IS NOT NULL AND r.delivered_at IS NULL) "
+      + "ORDER BY i.opened_at",
+  ).bind(channel, channel, channel, at - RECOVERY_RETRY_WINDOW_MS).all();
+  return (query.results || [])
+    .filter((incident) => SEVERITY[incident.severity] >= SEVERITY[minimum])
+    .map((incident) => ({
+      channel,
+      incident,
+      eventType: incident.status === "resolved" ? "resolved" : "opened",
+      dueAt: incident.attempts
+        ? Number(incident.last_attempt_at || 0) + retryDelay(incident.attempts)
+        : incident.status === "resolved" ? incident.resolved_at : incident.opened_at + NOTIFY_CONFIRMATION_MS,
+    }));
 }
 
-async function processResult(env, input, executionContext) {
+// Called from the coordinator alarm, which is the only sender, so two sends of
+// the same message cannot overlap. Returns when it next needs to run.
+async function flushNotifications(env) {
+  const at = now();
+  const owed = (await Promise.all(["discord", "messenger"].map((channel) => owedNotifications(env, channel, at)))).flat();
+  const wakeups = [];
+  const due = [];
+  for (const item of owed) {
+    if (item.dueAt > at) {
+      wakeups.push(item.dueAt);
+      continue;
+    }
+    const maintenance = item.eventType === "opened"
+      && await activeMaintenance(env, { id: item.incident.monitor_id, component_id: item.incident.component_id }, at);
+    if (maintenance) wakeups.push(at + NOTIFY_CONFIRMATION_MS);
+    else due.push(item);
+  }
+  due.sort((left, right) => left.dueAt - right.dueAt);
+  if (due.length > DELIVERIES_PER_FLUSH) wakeups.push(at);
+  let released = 0;
+  await Promise.all(due.slice(0, DELIVERIES_PER_FLUSH).map(async ({ incident, eventType, channel }) => {
+    if (await deliverChannel(env, incident, eventType, channel)) released += 1;
+    else wakeups.push(now() + retryDelay(incident.attempts + 1));
+  }));
+  return { released, next_at: wakeups.length ? Math.min(...wakeups) : null };
+}
+
+async function processResult(env, input) {
   const result = normalizeProbeResult(input);
   const monitor = await env.MONITORING_DB.prepare(
     "SELECT * FROM monitors WHERE id=? AND enabled=1",
@@ -292,13 +319,12 @@ async function processResult(env, input, executionContext) {
     const { incident } = await openIncident(env, monitor, result);
     await env.MONITORING_DB.prepare("UPDATE monitor_state SET current_incident_id=? WHERE monitor_id=?")
       .bind(incident.id, monitor.id).run();
-    // Pages are released by flushNotifications once the outage has outlived the
-    // confirmation window, so nothing is sent from this path.
+    // Nothing is sent from here. flushNotifications releases outage pages once
+    // they outlive the confirmation window, and sends recoveries.
   } else if (transition.state === "UP" && before !== "UP") {
-    const incident = await resolveIncident(env, monitor, result);
+    await resolveIncident(env, monitor, result);
     await env.MONITORING_DB.prepare("UPDATE monitor_state SET current_incident_id=NULL WHERE monitor_id=?")
       .bind(monitor.id).run();
-    if (incident) executionContext.waitUntil(notifyTransition(env, incident, monitor, "resolved"));
   }
 
   return { state: transition.state, previous_state: before, maintenance: maintenance || null };
@@ -796,7 +822,7 @@ async function messengerCallback(request, env) {
 
 export default class StatusMonitoring extends WorkerEntrypoint {
   async processResult(result) {
-    return processResult(this.env, result, this.ctx);
+    return processResult(this.env, result);
   }
 
   async flushNotifications() {
