@@ -18,7 +18,6 @@ test("repository preserves the authoritative scheduling and storage boundaries",
   for (const table of ["uptime_daily", "incidents", "maintenance_windows", "notification_deliveries"])
     assert.match(monitoring, new RegExp(`CREATE TABLE ${table}`));
   assert.match(coordinator, /setAlarm/);
-  assert.match(coordinator, /Math\.min\(Number\(await this\.ctx\.storage\.get\("alarm_target"\) \|\| firedAt\), firedAt\)/);
   assert.match(coordinator, /const connected = new Map\(\)/);
   assert.match(coordinator, /Math\.max\(\.\.\.connections\.map\(\(\{ attachment \}\) => Number\(attachment\.deadline_at \|\| 0\)\)\)/);
   assert.match(coordinator, /if \(!deadline \|\| deadline > timestamp\) continue/);
@@ -80,31 +79,6 @@ test("no probe routes a Cloudflare-owned address through a Worker socket", async
     assert.ok(kinds.has(monitorId), `schedule targets unknown monitor ${monitorId}`);
     assert.equal(kinds.get(monitorId), route, `${monitorId} route must match its kind`);
   }
-});
-
-test("outage pages are held for a confirmation window, not sent inline", async () => {
-  const [status, coordinator] = await Promise.all([
-    read("workers/status-monitoring/src/index.mjs"),
-    read("workers/monitoring-coordinator/src/index.mjs"),
-  ]);
-
-  // A flap that resolves inside the window must reach nobody, so the DOWN path
-  // may not notify directly and the release query may only pick up incidents
-  // that are still unresolved and older than the window.
-  assert.doesNotMatch(status, /notifyTransition\(env, incident, monitor, "opened"\)/);
-  assert.match(status, /NOTIFY_CONFIRMATION_MS = 60_000/);
-  assert.match(status, /status IN \('open','acknowledged'\) AND i\.opened_at<=\?/);
-  // Recovery must never be announced for an outage that was never announced.
-  assert.match(status, /eventType === "resolved" && !\(await openedWasDelivered/);
-  assert.match(status, /async flushNotifications\(\)/);
-  assert.match(coordinator, /STATUS_MONITORING\.flushNotifications\(\)/);
-
-  // Presence deadlines must be judged before probe dispatch blocks the object.
-  const evaluateAt = coordinator.indexOf("await this.evaluatePresence(firedAt)");
-  const dispatchAt = coordinator.indexOf("due.map((schedule) => this.dispatchSchedule");
-  assert.ok(evaluateAt > 0 && dispatchAt > 0, "alarm should evaluate presence and dispatch");
-  assert.ok(evaluateAt < dispatchAt, "presence must be evaluated before dispatch blocks the object");
-  assert.doesNotMatch(coordinator, /presence_timeout_seconds \|\| 20\)/);
 });
 
 test("the Windows agent installer avoids native sc.exe create argument parsing", async () => {

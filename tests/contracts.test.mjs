@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  isDueAt,
+  latestDue,
   nextDue,
   normalizeProbeResult,
   occurrenceKey,
@@ -14,8 +14,10 @@ test("anchor schedules recover without drift or catch-up", () => {
   const schedule = { anchor_at: 1_000, interval_seconds: 30 };
   assert.equal(nextDue(schedule, 1_000), 31_000);
   assert.equal(nextDue(schedule, 72_345), 91_000);
-  assert.equal(isDueAt(schedule, 61_000), true);
-  assert.equal(isDueAt(schedule, 61_001), false);
+  assert.equal(latestDue(schedule, 999), null);
+  assert.equal(latestDue(schedule, 1_000), 1_000);
+  assert.equal(latestDue(schedule, 61_000), 61_000);
+  assert.equal(latestDue(schedule, 90_999), 61_000);
   assert.equal(occurrenceKey("schedule:web", 61_000), "schedule:web:61000");
 });
 

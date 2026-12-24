@@ -4,9 +4,9 @@ Track service availability and device presence with Cloudflare Workers, a Rust a
 
 ## How a check runs
 
-1. A Durable Object sets an alarm for the next scheduled check or device deadline. Each schedule has a fixed anchor and interval. Late alarms skip missed intervals, so a delay cannot shift future checks or cause a burst of catch-up traffic.
+1. A Durable Object sets an alarm for the next scheduled check or device deadline. Each schedule has a fixed anchor and interval. A late alarm runs only the latest missed slot of each schedule, so a delay cannot skip a monitor, shift future checks or cause a burst of catch-up traffic.
 2. The coordinator claims the occurrence and dispatches HTTP and TCP checks to Workers. UDP probes go to Lambda with a signed request. The Rust agent sends WebSocket heartbeats for devices that cannot accept inbound connections.
-3. Healthy probes write the latest result and daily totals directly to D1. Failures and recoveries go through incident processing. A 60-second confirmation window suppresses notifications for short outages.
+3. Healthy probes write the latest result and daily totals directly to D1. Failures and recoveries go through incident processing. A device counts as down after it misses as many heartbeat deadlines in a row as its failure threshold, whether its agent stopped cleanly or lost its connection. A 60-second confirmation window suppresses notifications for short outages. Failed notifications are retried with increasing delays, up to 15 minutes apart, for as long as the outage lasts.
 
 For example, a monitor anchored at 12:00 with a 30-second interval keeps its 12:01:00 slot even if the previous alarm fires at 12:00:37.
 
